@@ -3,6 +3,13 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## Tuned build (local)
+
+- Merged upstream [#96](https://github.com/majmichu1/UScreen/pull/96): 120 Hz modes, faster capture, client pacing.
+- Bitrate ceiling up to 300 Mbps and frame rate up to 144 fps (experimental).
+- Presets, a scale for the tablet's screen (`display_scale`, KDE only) and a Stats tab (`uscreen-gui --stats`) with CSV recording. The daemon publishes the figures in `$XDG_RUNTIME_DIR/uscreen/stats.json`.
+- `packaging/arch-tuned` builds the working tree as `uscreen-tuned`.
+
 ## 1.2.22 — 2026-12-20
 
 - `uscreen doctor` now compares the version of the app on the tablet with the host and warns when they differ. An old host with a newer app does not understand its messages, which showed up as a laggy pen.

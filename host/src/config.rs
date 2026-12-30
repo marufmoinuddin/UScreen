@@ -6,18 +6,9 @@ use std::path::PathBuf;
 mod tablet_limit;
 pub use tablet_limit::TabletLimit;
 
-/// Highest bitrate the USB transport actually sustains. Beyond this the encoder
-/// outruns the link, frames pile up in every queue along the way and latency
-/// grows without bound — the stream does not get sharper, only later.
-///
-/// This is a hard ceiling rather than a hint because the value is persisted:
-/// a bad number pushed once from the tablet stays in the config file and keeps
-/// poisoning every subsequent run.
-pub const MAX_BITRATE_KBPS: u32 = 60_000;
-pub const MIN_BITRATE_KBPS: u32 = 1_000;
-
-pub const MAX_FPS: u32 = 120;
-pub const MIN_FPS: u32 = 10;
+#[path = "../../shared/limits.rs"]
+mod limits;
+pub use limits::*;
 
 /// Constant-quality target for the encoder (lower = sharper, more bits).
 ///
@@ -111,6 +102,9 @@ pub struct FileConfig {
     /// "right" (default), "left", "above" or "below". Anything else is
     /// treated as "right" rather than refusing to start over a typo.
     pub position: String,
+    /// Scale of the tablet's screen in percent, applied when it is switched on.
+    /// 0 leaves it to the desktop. KDE Plasma only.
+    pub display_scale: u32,
     /// Encode in 10 bits (HEVC Main10). The captured desktop is 8-bit and
     /// cannot be otherwise, so this adds no colour — it gives the encoder
     /// more precision to work in, which is what removes banding from
@@ -183,6 +177,7 @@ impl Default for FileConfig {
             stream_scale: 1,
             pen_only: false,
             position: "right".into(),
+            display_scale: 0,
             ten_bit: false,
             require_token: true,
             check_updates: true,
@@ -255,7 +250,7 @@ impl FileConfig {
         let bitrate = self.bitrate.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
         if bitrate != self.bitrate {
             tracing::warn!(
-                "Bitrate {} kbps is beyond what the USB transport sustains — clamped to {} kbps",
+                "Bitrate {} kbps is out of range — clamped to {} kbps",
                 self.bitrate,
                 bitrate
             );
@@ -269,10 +264,13 @@ impl FileConfig {
         }
         for profile in self.tablets.values_mut() {
             profile.fps = profile.fps.map(|f| f.clamp(MIN_FPS, MAX_FPS));
+            profile.bitrate =
+                profile.bitrate.map(|b| b.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS));
         }
 
         self.quality = self.quality.clamp(MIN_QUALITY, MAX_QUALITY);
         self.stream_scale = self.stream_scale.clamp(1, 4);
+        self.display_scale = clamp_display_scale(self.display_scale);
         self.max_tablets.sanitize();
         if !matches!(self.adb_transport.as_str(), "auto" | "usb" | "wifi") {
             tracing::warn!(
@@ -329,8 +327,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_and_tablet_profiles_support_up_to_120_fps() {
-        for (requested, expected) in [(60, 60), (90, 90), (120, 120), (144, 120)] {
+    fn desktop_and_tablet_profiles_support_up_to_144_fps() {
+        for (requested, expected) in [(60, 60), (90, 90), (120, 120), (144, 144), (240, 144)] {
             let mut cfg = FileConfig { fps: requested, ..FileConfig::default() };
             cfg.tablets.entry("test".into()).or_default().fps = Some(requested);
             cfg.sanitize();

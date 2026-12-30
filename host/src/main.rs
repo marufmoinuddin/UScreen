@@ -16,6 +16,7 @@ mod latency;
 mod osk;
 mod rotation;
 mod runtime;
+mod stats;
 mod stream;
 mod tray;
 mod update;

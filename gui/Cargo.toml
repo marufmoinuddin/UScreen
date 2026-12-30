@@ -8,3 +8,4 @@ description = "Settings and status GUI for the uscreen USB display server"
 eframe = "0.32"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+serde_json = "1"

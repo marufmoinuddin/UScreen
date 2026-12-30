@@ -234,7 +234,7 @@ pub fn run(
                 }
             }
             if tx.receiver_count() > 0 {
-                latency.on_encoded(seq);
+                latency.on_encoded(seq, data.len());
                 let _ = tx.send(crate::capture::VideoPacket { data, is_idr, seq });
             }
             seq = seq.wrapping_add(1);

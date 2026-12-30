@@ -1,5 +1,6 @@
 use crate::capture::VideoPacket;
 use anyhow::Result;
+use crate::stats::SendCounters;
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,12 +23,14 @@ pub struct VideoSender {
     pub packets: broadcast::Sender<VideoPacket>,
     #[cfg(not(feature = "inproc-encoder"))]
     drained: Arc<Notify>,
+    pub counters: Arc<SendCounters>,
 }
 
 #[derive(Clone)]
 pub struct VideoSubscriptions {
     tx: broadcast::WeakSender<VideoPacket>,
     drained: Arc<Notify>,
+    counters: Arc<SendCounters>,
 }
 
 pub fn video_channel() -> (VideoSender, VideoSubscriptions) {
@@ -35,11 +38,13 @@ pub fn video_channel() -> (VideoSender, VideoSubscriptions) {
     let subscriptions = VideoSubscriptions {
         tx: tx.downgrade(),
         drained: Arc::new(Notify::new()),
+        counters: Arc::default(),
     };
     let sender = VideoSender {
         packets: tx,
         #[cfg(not(feature = "inproc-encoder"))]
         drained: subscriptions.drained.clone(),
+        counters: subscriptions.counters.clone(),
     };
     (sender, subscriptions)
 }
@@ -247,6 +252,7 @@ impl StreamServer {
             video.drained.notify_one();
             if lagged > 0 {
                 warn!("Client lagged {} frames, resuming at next IDR", lagged);
+                video.counters.dropped.fetch_add(lagged, Ordering::Relaxed);
                 lagged = 0;
                 wait_for_idr = true;
                 if !batch.iter().any(|p| p.is_idr) {
@@ -260,6 +266,7 @@ impl StreamServer {
             if batch.len() > MAX_BACKLOG {
                 if let Some(pos) = batch.iter().rposition(|p| p.is_idr) {
                     dropped += pos as u64;
+                    video.counters.dropped.fetch_add(pos as u64, Ordering::Relaxed);
                     batch.drain(..pos);
                 }
             }
@@ -281,6 +288,7 @@ impl StreamServer {
                 if wait_for_idr {
                     if !packet.is_idr {
                         dropped += 1;
+                        video.counters.dropped.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     if dropped > 0 {
@@ -294,9 +302,18 @@ impl StreamServer {
 
             // Flush once per batch for lowest latency without extra syscalls
             socket.flush().await?;
+            video.counters.unsent.fetch_max(Self::unsent_bytes(&socket), Ordering::Relaxed);
         }
 
         Ok(())
+    }
+
+    /// Bytes the kernel still holds for this client.
+    fn unsent_bytes(socket: &TcpStream) -> u32 {
+        use std::os::fd::AsRawFd;
+        let mut n: libc::c_int = 0;
+        let rc = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
+        if rc == 0 { n.max(0) as u32 } else { 0 }
     }
 
     /// Best-effort: a kernel that refuses the hint is not a reason to fail the

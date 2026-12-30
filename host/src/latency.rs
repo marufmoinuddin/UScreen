@@ -44,6 +44,7 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct LatencyTracker {
     inner: Arc<Mutex<Inner>>,
+    pub stats: crate::stats::StatsHub,
 }
 
 impl LatencyTracker {
@@ -52,7 +53,8 @@ impl LatencyTracker {
     }
 
     /// An access unit just left the encoder.
-    pub fn on_encoded(&self, seq: u32) {
+    pub fn on_encoded(&self, seq: u32, bytes: usize) {
+        self.stats.on_encoded(bytes);
         let Ok(mut g) = self.inner.lock() else { return };
         let now = Instant::now();
         g.last_report.get_or_insert(now);
@@ -101,6 +103,7 @@ impl LatencyTracker {
         }
         let micros = now.duration_since(at).as_micros().min(u32::MAX as u128) as u32;
         g.sent.drain(..=pos);
+        self.stats.on_ack(micros, (decode_us > 0).then(|| decode_us.min(u32::MAX as i64) as u32));
         if g.samples.len() < MAX_SAMPLES {
             g.samples.push(micros);
             if decode_us > 0 {
@@ -176,7 +179,7 @@ mod tests {
     fn acknowledged_frames_remain_in_the_bounded_pause_history() {
         let tracker = LatencyTracker::new();
         for seq in 0..(MAX_SAMPLES as u32 + 1) {
-            tracker.on_encoded(seq);
+            tracker.on_encoded(seq, 1);
         }
         tracker.on_rendered(MAX_SAMPLES as u32, 10);
         let history = tracker.inner.lock().unwrap();

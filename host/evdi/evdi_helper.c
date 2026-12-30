@@ -138,12 +138,29 @@ static int g_wait_n = 0;
 static long long g_grab_sum_us = 0;     /* evdi_grab_pixels duration */
 static int g_grab_n = 0;
 static int g_immediate_n = 0;           /* requests the kernel answered at once */
+/* The same three figures over one second, for the live statistics. */
+static long long g_sec_wait_us = 0, g_sec_grab_us = 0, g_sec_lat_us = 0;
+static int g_sec_wait_n = 0, g_sec_grab_n = 0, g_sec_lat_n = 0; /* lat: swap lock */
 static int g_empty_n = 0;               /* grabs that returned no damaged rects */
 /* Request the next frame as soon as the previous one has been grabbed
    instead of waiting for the next period tick. USCREEN_NO_PIPELINE=1 restores
    the strictly paced cycle for comparison. */
 static int g_pipeline = 1;
 static volatile long long g_last_request_ms = 0;
+
+/* SIGUSR1: a tablet joined and needs a keyframe, which the encoder makes once
+   per second's worth of frames. At the idle rate that is up to half a minute
+   of black, so repeat the still picture at full rate until one is due. */
+static _Atomic int g_repeat_frames = 0;
+
+static void handle_repeat(int sig) {
+    (void)sig;
+    g_repeat_frames = g_fps + 2;
+}
+
+static long long keepalive_ms(void) {
+    return g_repeat_frames > 0 ? 1000 / (g_fps > 0 ? g_fps : 60) : IDLE_KEEPALIVE_MS;
+}
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -824,7 +841,10 @@ static void grab_now(void) {
     int num_rects = capacity;
     long long t0 = now_us();
     evdi_grab_pixels(g_handle, rects, &num_rects);
-    g_grab_sum_us += now_us() - t0;
+    long long grab_us = now_us() - t0;
+    g_grab_sum_us += grab_us;
+    g_sec_grab_us += grab_us;
+    g_sec_grab_n++;
     g_grab_n++;
     if (num_rects <= 0) {
         /* libevdi also returns zero if the driver failed during a copy. */
@@ -856,8 +876,11 @@ static void on_update_ready(int buffer_to_be_updated, void *user_data) {
     (void)user_data;
     (void)buffer_to_be_updated;
     if (g_update_pending) {
-        g_wait_sum_us += now_us() - g_req_us;
+        long long wait_us = now_us() - g_req_us;
+        g_wait_sum_us += wait_us;
         g_wait_n++;
+        g_sec_wait_us += wait_us;
+        g_sec_wait_n++;
     }
     g_update_pending = 0;
     grab_now();
@@ -989,7 +1012,7 @@ static void *writer_thread(void *arg) {
         while (g_running && (!g_buffers_ready || !g_latest_valid)) {
             long wait_ns = period_ns;
             if (have_frame && g_buffers_ready && frame_generation == g_mode_generation) {
-                long long remaining_ms = IDLE_KEEPALIVE_MS - (now_ms() - g_last_write_ms);
+                long long remaining_ms = keepalive_ms() - (now_ms() - g_last_write_ms);
                 if (remaining_ms <= 0) break;
                 wait_ns = (long)(remaining_ms * 1000000LL);
             }
@@ -1051,11 +1074,12 @@ static void *writer_thread(void *arg) {
             fresh = 1;
         }
         long long now_ms_write = now_ms();
-        if (!have_frame || (!fresh && now_ms_write - g_last_write_ms < IDLE_KEEPALIVE_MS)) {
+        if (!have_frame || (!fresh && now_ms_write - g_last_write_ms < keepalive_ms())) {
             pthread_mutex_unlock(&g_swap_mutex);
             continue;
         }
         g_last_write_ms = now_ms_write;
+        if (g_repeat_frames > 0) g_repeat_frames--;
 
         /* A mode change can free any buffer still in the pool while we write. */
         size_t size = g_packed_size;
@@ -1101,11 +1125,14 @@ static void *writer_thread(void *arg) {
 
         /* Only freshly grabbed frames say anything about capture latency;
            keepalive repeats would report the age of stale content. */
-        if (fresh && sent && frame_generation == g_mode_generation && g_write_grab_us > 0
-                && g_lat_count < LAT_SAMPLES) {
+        if (fresh && sent && frame_generation == g_mode_generation && g_write_grab_us > 0) {
             long long d = now_us() - g_write_grab_us;
-            if (d >= 0 && d < 1000000)
-                g_lat_us[g_lat_count++] = (int)d;
+            if (d >= 0 && d < 1000000) {
+                g_sec_lat_us += d;
+                g_sec_lat_n++;
+                if (g_lat_count < LAT_SAMPLES)
+                    g_lat_us[g_lat_count++] = (int)d;
+            }
         }
         pthread_mutex_unlock(&g_swap_mutex);
     }
@@ -1128,6 +1155,7 @@ static void run_event_loop(evdi_handle handle) {
     fds[0].events = POLLIN;
 
     long long last_stats_ms = now_ms();
+    long long last_live_ms = last_stats_ms;
     long long last_fallback_grab_ms = 0;
     if (getenv("USCREEN_NO_PIPELINE")) g_pipeline = 0;
     long long stats_grab_base = 0;
@@ -1210,6 +1238,21 @@ static void run_event_loop(evdi_handle handle) {
             recheck_partial_frame();
             if (!g_update_pending)
                 grab_now();
+        }
+
+        if (now - last_live_ms >= 1000) {
+            last_live_ms = now;
+            pthread_mutex_lock(&g_swap_mutex);
+            double lat = g_sec_lat_n ? g_sec_lat_us / 1000.0 / g_sec_lat_n : 0.0;
+            g_sec_lat_us = 0; g_sec_lat_n = 0;
+            pthread_mutex_unlock(&g_swap_mutex);
+            if (g_sec_wait_n || g_sec_grab_n) {
+                printf("STATS %.2f %.2f %.2f\n",
+                       g_sec_wait_n ? g_sec_wait_us / 1000.0 / g_sec_wait_n : 0.0,
+                       g_sec_grab_n ? g_sec_grab_us / 1000.0 / g_sec_grab_n : 0.0, lat);
+                fflush(stdout);
+            }
+            g_sec_wait_us = 0; g_sec_wait_n = 0; g_sec_grab_us = 0; g_sec_grab_n = 0;
         }
 
         if (now - last_stats_ms >= 5000) {
@@ -1345,6 +1388,8 @@ int main(int argc, char *argv[]) {
     sa.sa_handler = handle_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = handle_repeat;
+    sigaction(SIGUSR1, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     /* Reuse an existing EVDI device if one is free (e.g. from a previous

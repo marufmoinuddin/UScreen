@@ -53,3 +53,6 @@ AGENTS.md
 target-deb12/
 __pycache__/
 *.pyc
+packaging/arch-tuned/src/
+packaging/arch-tuned/pkg/
+packaging/arch-tuned/*.tar.*

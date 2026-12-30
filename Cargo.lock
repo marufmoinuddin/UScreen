@@ -3720,6 +3720,7 @@ version = "1.2.22"
 dependencies = [
  "eframe",
  "serde",
+ "serde_json",
  "toml",
 ]
 

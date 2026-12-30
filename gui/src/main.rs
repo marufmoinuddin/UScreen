@@ -10,6 +10,10 @@ use std::time::Duration;
 #[path = "../../shared/tablet_limit.rs"]
 mod tablet_limit;
 use tablet_limit::TabletLimit;
+#[path = "../../shared/limits.rs"]
+mod limits;
+use limits::*;
+mod stats;
 
 /// Mirror of the daemon's config file (~/.config/uscreen/config.toml).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -28,6 +32,8 @@ struct FileConfig {
     /// the whole file back, so a field it does not know about is a field it
     /// silently erases.
     position: String,
+    /// Percent; 0 leaves the scale to the desktop.
+    display_scale: u32,
     ten_bit: bool,
     require_token: bool,
     check_updates: bool,
@@ -66,6 +72,7 @@ impl Default for FileConfig {
             stream_scale: 1,
             pen_only: false,
             position: "right".into(),
+            display_scale: 0,
             ten_bit: false,
             require_token: true,
             check_updates: true,
@@ -89,12 +96,6 @@ fn config_path() -> PathBuf {
     PathBuf::from(home).join(".config/uscreen/config.toml")
 }
 
-// Kept in sync with `host/src/config.rs`. TODO: share that module instead of
-// mirroring it here — the duplication is what let these drift in the first place.
-const MAX_BITRATE_KBPS: u32 = 60_000;
-const MIN_BITRATE_KBPS: u32 = 1_000;
-const MAX_FPS: u32 = 120;
-const MIN_FPS: u32 = 10;
 const DEFAULT_QUALITY: u32 = 18;
 const MIN_QUALITY: u32 = 12;
 const MAX_QUALITY: u32 = 32;
@@ -112,6 +113,7 @@ impl FileConfig {
         cfg.fps = cfg.fps.clamp(MIN_FPS, MAX_FPS);
         cfg.quality = cfg.quality.clamp(MIN_QUALITY, MAX_QUALITY);
         cfg.stream_scale = cfg.stream_scale.clamp(1, 4);
+        cfg.display_scale = clamp_display_scale(cfg.display_scale);
         cfg.max_tablets.sanitize();
         cfg
     }
@@ -367,6 +369,8 @@ struct App {
     encoder_error: Option<String>,
     /// Newer release, if the check made when the window opened found one.
     update: Arc<Mutex<Option<String>>>,
+    show_stats: bool,
+    stats: stats::StatsView,
 }
 
 const RELEASES_API: &str = "https://api.github.com/repos/majmichu1/UScreen/releases/latest";
@@ -434,7 +438,12 @@ impl App {
             std::thread::sleep(Duration::from_secs(2));
         });
 
+        let stats = stats::StatsView::default();
+        stats.start();
+
         Self {
+            show_stats: std::env::args().any(|a| a == "--stats"),
+            stats,
             saved_cfg: cfg.clone(),
             cfg,
             status,
@@ -511,6 +520,44 @@ impl App {
             }
             Err(e) => self.message = format!("Save failed: {}", e),
         }
+    }
+}
+
+struct Preset {
+    name: &'static str,
+    size: (u32, u32),
+    fps: u32,
+    mbps: u32,
+    /// Percent; 0 keeps whatever is set.
+    scale: u32,
+}
+
+const PRESETS: [Preset; 3] = [
+    Preset { name: "Lowest delay", size: (1440, 900), fps: 120, mbps: 100, scale: 100 },
+    Preset { name: "Balanced", size: (1920, 1200), fps: 120, mbps: 300, scale: 133 },
+    Preset { name: "Sharpest", size: (2880, 1800), fps: 60, mbps: 150, scale: 0 },
+];
+
+impl Preset {
+    fn apply(&self, cfg: &mut FileConfig) {
+        (cfg.width, cfg.height) = self.size;
+        cfg.fps = self.fps;
+        cfg.bitrate = self.mbps * 1000;
+        cfg.auto_resolution = false;
+        cfg.stream_scale = 1;
+        cfg.pen_only = false;
+        if self.scale > 0 { cfg.display_scale = self.scale; }
+    }
+
+    fn matches(&self, cfg: &FileConfig) -> bool {
+        let mut wanted = cfg.clone();
+        self.apply(&mut wanted);
+        wanted == *cfg
+    }
+
+    fn describe(&self) -> String {
+        let scale = if self.scale > 0 { format!(", scale {} %", self.scale) } else { String::new() };
+        format!("{} × {} at {} fps, up to {} Mbps{scale}", self.size.0, self.size.1, self.fps, self.mbps)
     }
 }
 
@@ -693,11 +740,33 @@ impl eframe::App for App {
             });
 
             ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                for (stats, label) in [(false, "Settings"), (true, "Stats")] {
+                    ui.selectable_value(&mut self.show_stats, stats,
+                        egui::RichText::new(label).strong().size(15.0));
+                }
+            });
             ui.separator();
             ui.add_space(8.0);
+            if self.show_stats {
+                self.stats.show(ui);
+                return;
+            }
 
             // ----- Settings -----
-            ui.label(egui::RichText::new("Settings").strong().size(15.0));
+            ui.label("Presets");
+            ui.horizontal_wrapped(|ui| {
+                for preset in &PRESETS {
+                    if ui.selectable_label(preset.matches(&self.cfg), preset.name)
+                        .on_hover_text(preset.describe())
+                        .clicked()
+                    {
+                        preset.apply(&mut self.cfg);
+                    }
+                }
+            });
+            ui.label(egui::RichText::new("Fills in the settings below; Apply makes them active.")
+                .weak().size(11.0));
             ui.add_space(8.0);
 
             egui::Grid::new("settings")
@@ -770,15 +839,22 @@ impl eframe::App for App {
                     ui.label("Bitrate ceiling");
                     ui.vertical(|ui| {
                         let mut mbps = self.cfg.bitrate as f32 / 1000.0;
-                        // Capped at what the USB transport actually sustains:
-                        // past that the encoder just outruns the link and the
-                        // extra bits turn into queueing delay, not sharpness.
                         if ui
-                            .add(egui::Slider::new(&mut mbps, 5.0..=60.0).suffix(" Mbps"))
+                            .add(egui::Slider::new(&mut mbps, 5.0..=(MAX_BITRATE_KBPS / 1000) as f32)
+                                .logarithmic(true)
+                                .fixed_decimals(0)
+                                .suffix(" Mbps"))
                             .changed()
                         {
-                            self.cfg.bitrate = (mbps * 1000.0) as u32;
+                            self.cfg.bitrate = (mbps.round() * 1000.0) as u32;
                         }
+                        let frame_kb = self.cfg.bitrate / self.cfg.fps.max(1) / 8;
+                        ui.label(egui::RichText::new(if frame_kb > 150 {
+                            format!("Up to {frame_kb} KB per frame. Big frames can take the tablet \
+                                     longer to decode; check the delay in Stats.")
+                        } else {
+                            format!("Up to {frame_kb} KB per frame")
+                        }).weak().size(11.0));
                         ui.label(
                             egui::RichText::new(
                                 "Only a cap for bursts — a desktop streams well below it",
@@ -793,8 +869,9 @@ impl eframe::App for App {
                     egui::ComboBox::from_id_salt("fps")
                         .selected_text(format!("{} fps", self.cfg.fps))
                         .show_ui(ui, |ui| {
-                            for f in [30u32, 60, 90, MAX_FPS] {
-                                ui.selectable_value(&mut self.cfg.fps, f, format!("{} fps", f));
+                            for f in [30u32, 60, 90, 120, MAX_FPS] {
+                                let label = if f == MAX_FPS { format!("{f} fps (experimental)") } else { format!("{f} fps") };
+                                ui.selectable_value(&mut self.cfg.fps, f, label);
                             }
                         });
                     ui.end_row();
@@ -853,6 +930,20 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.cfg.position, v.to_string(), label);
                             }
                         });
+                    ui.end_row();
+
+                    ui.label("Screen scale");
+                    ui.vertical(|ui| {
+                        let label = |p: u32| if p == 0 { "Leave to the desktop".to_string() } else { format!("{p} %") };
+                        egui::ComboBox::from_id_salt("display_scale")
+                            .selected_text(label(self.cfg.display_scale))
+                            .show_ui(ui, |ui| {
+                                for p in [0u32, 100, 125, 133, 150, 175, 200] {
+                                    ui.selectable_value(&mut self.cfg.display_scale, p, label(p));
+                                }
+                            });
+                        ui.label(egui::RichText::new("Only the tablet's screen. KDE Plasma only.").small().weak());
+                    });
                     ui.end_row();
 
                     ui.label("Colour depth");
@@ -1077,7 +1168,7 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([400.0, 600.0])
+            .with_inner_size([440.0, 720.0])
             .with_min_inner_size([360.0, 520.0])
             .with_app_id("uscreen")
             // Window icon from the same picture as the launcher and tray, so
@@ -1151,6 +1242,8 @@ mod tests {
             encoder_check: None,
             encoder_error: None,
             update: Arc::new(Mutex::new(None)),
+            show_stats: false,
+            stats: stats::StatsView::default(),
         }
     }
 
@@ -1195,6 +1288,8 @@ mod tests {
             encoder_check: None,
             encoder_error: None,
             update: Arc::new(Mutex::new(None)),
+            show_stats: false,
+            stats: stats::StatsView::default(),
         };
         app.apply(false);
         assert_eq!(std::fs::read(config_path()).unwrap(), original,
@@ -1375,6 +1470,18 @@ mod tests {
                 .expect("Autostart checkbox must be present in the rendered UI");
             assert_eq!(checkbox.is_disabled(), checking,
                 "Autostart must not stop the daemon underneath an in-flight Apply & restart");
+        }
+    }
+
+    #[test]
+    fn presets_stay_within_the_limits_and_change_only_the_picture() {
+        for preset in &PRESETS {
+            let mut cfg = FileConfig { encoder: "hevc_nvenc".into(), position: "below".into(), ..Default::default() };
+            assert!(!preset.matches(&cfg));
+            preset.apply(&mut cfg);
+            assert!(preset.matches(&cfg));
+            assert!(cfg.bitrate <= MAX_BITRATE_KBPS && cfg.fps <= MAX_FPS);
+            assert_eq!((cfg.encoder.as_str(), cfg.position.as_str()), ("hevc_nvenc", "below"));
         }
     }
 }

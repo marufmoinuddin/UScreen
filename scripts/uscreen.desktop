@@ -8,3 +8,8 @@ StartupWMClass=uscreen
 Terminal=false
 Categories=Utility;Settings;
 Keywords=display;tablet;second screen;monitor;
+Actions=stats;
+
+[Desktop Action stats]
+Name=Live stats
+Exec=uscreen-gui --stats

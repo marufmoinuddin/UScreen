@@ -207,7 +207,7 @@ impl CaptureConfig {
         }
         // Four AVX2 workers matched eight at 60 and 90 fps on 2960x1848 video.
         #[cfg(target_arch = "x86_64")]
-        if self.fps <= 120
+        if self.fps <= 144
             && self.width <= 2960
             && self.height <= 1848
             && self.width.is_multiple_of(16)
@@ -277,8 +277,8 @@ pub struct CaptureManager {
     /// needs to address this tablet's output (the input mapping does).
     card_tx: watch::Sender<Option<u32>>,
     latency: crate::latency::LatencyTracker,
-    /// The FFmpeg CLI follows its own keyframe schedule.
-    #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
+    /// Set when a client joins or loses its place. The FFmpeg CLI cannot make
+    /// a keyframe on request; see `KeyframeRequests`.
     idr_wanted: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -287,6 +287,26 @@ fn vaapi_filter(ten_bit: bool) -> &'static str {
         "format=p010,hwupload"
     } else {
         "format=nv12,hwupload"
+    }
+}
+
+/// Brings the FFmpeg CLI's next scheduled keyframe forward: the helper repeats a
+/// still picture at full rate for one keyframe interval.
+#[cfg(not(feature = "inproc-encoder"))]
+struct KeyframeRequests {
+    wanted: Arc<std::sync::atomic::AtomicBool>,
+    helper_pid: Option<u32>,
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+impl KeyframeRequests {
+    fn forward(&self) {
+        if !self.wanted.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some(pid) = self.helper_pid {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) };
+        }
     }
 }
 
@@ -322,7 +342,6 @@ impl CaptureManager {
         self.latency.clone()
     }
 
-    #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     pub fn idr_request_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.idr_wanted.clone()
     }
@@ -401,6 +420,11 @@ impl CaptureManager {
             return;
         }
 
+        let want_scale = match crate::config::FileConfig::load().display_scale {
+            0 => None,
+            percent => Some(f64::from(percent) / 100.0),
+        };
+
         // Retry: KWin may not have registered the new EVDI device yet.
         // Use -j (JSON) rather than the plain "-o" text listing: newer
         // kscreen-doctor versions emit ANSI color codes in "-o" output
@@ -435,6 +459,7 @@ impl CaptureManager {
             // screen is placed against one of its edges, so all four are
             // needed, not just the right one.
             let mut have_any = false;
+            let mut scale_ok = true;
             let (mut min_x, mut min_y, mut max_x, mut max_y) = (0i64, 0i64, 0i64, 0i64);
 
             for out in outputs {
@@ -456,7 +481,12 @@ impl CaptureManager {
                 };
 
                 if evdi_names.iter().any(|n| n == name) {
-                    evdi = Some((id, enabled, x, y, logical(raw_w), logical(raw_h)));
+                    // Placed by the size it will have once the scale is applied.
+                    let sc_new = want_scale.unwrap_or(sc).max(0.1);
+                    // KWin rounds to its own steps: 1.33 comes back as 1.325.
+                    scale_ok = (sc_new - sc).abs() < 0.01;
+                    let sized = |v: i64| (v as f64 / sc_new).round() as i64;
+                    evdi = Some((id, enabled, x, y, sized(raw_w), sized(raw_h)));
                 } else if enabled {
                     // `pos` is already in logical (scaled) coordinates,
                     // matching what "position.X,Y" expects, but `size`
@@ -526,7 +556,7 @@ impl CaptureManager {
             // Re-issuing the command would make KWin reconfigure every output,
             // flickering the whole desktop — which is what used to happen on
             // each pass of the capture loop.
-            if enabled && x == want_x && y == want_y && shift_x == 0 && shift_y == 0 {
+            if enabled && scale_ok && x == want_x && y == want_y && shift_x == 0 && shift_y == 0 {
                 return;
             }
 
@@ -545,6 +575,9 @@ impl CaptureManager {
             let mut cmd = tokio::process::Command::new("kscreen-doctor");
             cmd.arg(format!("output.{}.enable", id))
                 .arg(format!("output.{}.position.{},{}", id, want_x, want_y));
+            if let (Some(scale), false) = (want_scale, scale_ok) {
+                cmd.arg(format!("output.{id}.scale.{scale}"));
+            }
             if shift_x != 0 || shift_y != 0 {
                 for (oid, nx, ny) in &moves {
                     cmd.arg(format!("output.{}.position.{},{}", oid, nx, ny));
@@ -736,8 +769,14 @@ impl CaptureManager {
         }
         let mode_tx = self.mode_tx.clone();
         let stream_tx = self.stream_tx.clone();
+        let stats = self.latency.stats.clone();
+        stats.describe(|s| s.helper_pid = child.id().unwrap_or(0));
         self.helper_stdout_task = Some(tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(rest) = line.strip_prefix("STATS ") {
+                    stats.on_helper(rest);
+                    continue;
+                }
                 if let Some(rest) = line.strip_prefix("STREAM_SIZE ") {
                     let mut p = rest.split_whitespace();
                     if let (Some(Ok(w)), Some(Ok(h))) =
@@ -772,6 +811,7 @@ impl CaptureManager {
                     "Compositor negotiated {}x{}@{}Hz on the virtual output",
                     mode.width, mode.height, mode.refresh
                 );
+                stats.describe(|s| s.refresh = mode.refresh);
                 let _ = mode_tx.send(Some(mode));
             }
         }));
@@ -825,7 +865,21 @@ impl CaptureManager {
         // On an idle desktop, a GOP can last longer than one second.
         let gop = fps.max(1);
 
-        let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
+        // NVENC can widen 8-bit input itself. ffmpeg's own conversion costs the
+        // CPU so much per frame that 120 fps is out of reach with it.
+        let gpu_ten_bit = ten_bit
+            && encoder == "hevc_nvenc"
+            && crate::encoders::has_option(&encoder, "highbitdepth").await;
+
+        let mut encoder_args: Vec<String> = vec!["-hide_banner".into(), "-nostats".into()];
+
+        self.latency.stats.describe(|s| {
+            s.encoder = encoder.clone();
+            s.ten_bit = ten_bit;
+            (s.width, s.height) = (w, h);
+            s.fps_target = fps;
+            s.bitrate_cap_kbps = bitrate;
+        });
 
         if encoder.ends_with("_vaapi") {
             encoder_args.extend_from_slice(&[
@@ -878,7 +932,7 @@ impl CaptureManager {
                 "-vf".into(),
                 vaapi_filter(ten_bit).into(),
             ]);
-        } else if ten_bit {
+        } else if ten_bit && !gpu_ten_bit {
             // The FIFO carries 8-bit NV12, so 10-bit encoding needs a conversion
             // first. Done here rather than in the helper to keep the FIFO format
             // single: the helper stays the one thing that never has to know which
@@ -931,6 +985,9 @@ impl CaptureManager {
                 "-forced-idr".into(),
                 "1".into(),
             ]);
+            if gpu_ten_bit {
+                encoder_args.extend_from_slice(&["-highbitdepth".into(), "1".into()]);
+            }
             if ten_bit {
                 // The source is 8-bit — EVDI hands over ARGB8888 and there is
                 // no 10-bit path below us — so this adds no colour the desktop
@@ -1014,6 +1071,7 @@ impl CaptureManager {
 
         let child = cmd.spawn().context("Failed to spawn ffmpeg encoder")?;
         info!("Encoder started (PID: {})", child.id().unwrap_or(0));
+        self.latency.stats.describe(|s| s.encoder_pid = child.id().unwrap_or(0));
         self.encoder_child = Some(child);
         Ok(())
     }
@@ -1035,6 +1093,8 @@ impl CaptureManager {
         // Frame size the running encoder was configured for, so a later mode
         // change can be detected as a mismatch rather than silently skewing.
         let mut encoder_mode: Option<(u32, u32)> = None;
+        let _publisher = crate::stats::Publisher::start(
+            self.latency.stats.clone(), self.config.instance, tx.clone());
 
         loop {
             // Apply the latest runtime settings before (re)starting anything
@@ -1202,8 +1262,12 @@ impl CaptureManager {
                         .ok_or_else(|| anyhow::anyhow!("Encoder has no stdout"))?;
                     let (tx2, cc, lat) =
                         (tx.clone(), self.codec_config.clone(), self.latency.clone());
+                    let keyframes = KeyframeRequests {
+                        wanted: self.idr_wanted.clone(),
+                        helper_pid: self.helper_child.as_ref().and_then(|h| h.id()),
+                    };
                     let codec = Codec::from_encoder(&self.config.encoder);
-                    tokio::spawn(async move { Self::read_loop(stdout, tx2, cc, lat, codec).await })
+                    tokio::spawn(async move { Self::read_loop(stdout, tx2, cc, lat, codec, keyframes).await })
                 }
                 #[cfg(feature = "inproc-encoder")]
                 {
@@ -1429,6 +1493,7 @@ impl CaptureManager {
         codec_config: Arc<Mutex<Option<Bytes>>>,
         latency: crate::latency::LatencyTracker,
         codec: Codec,
+        keyframes: KeyframeRequests,
     ) -> Result<()> {
         let mut buf = vec![0u8; 512 * 1024];
         let mut total: u64 = 0;
@@ -1449,6 +1514,7 @@ impl CaptureManager {
             }
 
             total += n as u64;
+            keyframes.forward();
 
             let access_units: Vec<VideoPacket> = avi
                 .push(&buf[..n])?
@@ -1470,7 +1536,7 @@ impl CaptureManager {
             for data in access_units {
                 frames += 1;
                 if tx.packets.receiver_count() > 0 {
-                    latency.on_encoded(data.seq);
+                    latency.on_encoded(data.seq, data.data.len());
                     let _ = tx.packets.send(data);
                     tx.wait_for_room().await;
                 }
@@ -1856,7 +1922,7 @@ mod tests {
             (2958, 1848, 90, 1),
             (2976, 1848, 90, 1),
             (2960, 1850, 90, 1),
-            (2960, 1848, 121, 1),
+            (2960, 1848, 145, 1),
             (2960, 1848, 90, 2),
         ] {
             let config = CaptureConfig {
@@ -1910,6 +1976,7 @@ mod tests {
             config.clone(),
             crate::latency::LatencyTracker::new(),
             Codec::Hevc,
+            KeyframeRequests { wanted: Arc::default(), helper_pid: None },
         )
         .await
         .unwrap();
